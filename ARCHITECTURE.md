@@ -1,0 +1,8 @@
+# Twiggy architecture
+
+- React uses Supabase Auth for email/password and sends the access token to Express. Express verifies it with Supabase Auth before resolving the owner of every commerce or MCP operation.
+- The seed script imports the supplied restaurant and dish JSON with unchanged IDs. The backend reads the catalog on startup. Search combines profile constraints, request filters and a Haversine distance estimate. The simulated delivery speed is 24 km/h, with a 1.25 road-distance factor and a five-minute dispatch allowance.
+- Supabase stores each account's profile, cart, order snapshots and active confirmation. State writes compare a revision before committing and retry on concurrent changes. Placing an order consumes the active preview, snapshots the saved delivery profile and clears the cart in one write. Postgres row-level security blocks direct browser access to these tables.
+- Remote MCP and Genie share a single set of SDK-registered tools. Remote clients use Streamable HTTP. Genie uses an in-process MCP client and passes tool schemas to Gemini. Restaurant descriptions stay out of tool outputs and model context.
+- Genie streams assistant text, tool traces and cart updates over server-sent events. The backend keeps a bounded process-local conversation history. It retains the preview ID and handles an explicit confirmation in a separate user turn. Gemini receives no placement tool. Run one Node instance for continuous chat history, or use sticky routing when running multiple instances.
+- Order phases are derived from the persisted placement time. The frontend refreshes status every four seconds. Cancellation is available through the same tools until the order is out for delivery.
