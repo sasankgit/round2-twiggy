@@ -78,7 +78,39 @@ app.use('/api', authenticated)
 app.get('/api/profile', async (req, res) => res.json(await api.profile(req.user)))
 app.put('/api/profile', async (req, res) => res.json(await api.setProfile(req.user, profile.parse(req.body))))
 app.get('/api/cart', async (req, res) => res.json(await api.cart(req.user)))
-app.get('/api/orders', async (req, res) => res.json(tools.track_order.outputSchema.array().parse(await api.orders(req.user))))
+app.get('/api/usual', async (req, res) => res.json(await api.usual(req.user)))
+const ordersFor = async user => tools.track_order.outputSchema.array().parse(await api.orders(user))
+app.get('/api/orders', async (req, res) => res.json(await ordersFor(req.user)))
+app.get('/api/orders/events', async (req, res) => {
+  const { emit, controller } = startStream(res)
+  let previous
+  let timeout
+  const stop = setTimeout(() => res.end(), 5 * 60000)
+  controller.signal.addEventListener('abort', () => {
+    clearTimeout(timeout)
+    clearTimeout(stop)
+  }, { once: true })
+  async function push() {
+    try {
+      const orders = await ordersFor(req.user)
+      if (controller.signal.aborted || res.writableEnded) return
+      const version = JSON.stringify(orders.map(({ id, status }) => [id, status]))
+      if (version !== previous) {
+        emit('orders', orders)
+        previous = version
+      } else {
+        res.write(': keepalive\n\n')
+      }
+      timeout = setTimeout(push, 3500)
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        console.error(error)
+        res.end()
+      }
+    }
+  }
+  await push()
+})
 app.get('/api/orders/:id', async (req, res) => res.json(tools.track_order.outputSchema.parse(await api.track(req.user, { order_id: req.params.id }))))
 app.post('/api/restaurants/search', async (req, res) => {
   res.json(await api.search(req.user, tools.search_restaurants.inputSchema.parse(req.body)))
@@ -88,19 +120,21 @@ app.post('/api/restaurants/:id/menu', async (req, res) => {
 })
 app.post('/api/cart/edit', async (req, res) => res.json(await api.edit(req.user, tools.add_to_cart.inputSchema.parse(req.body))))
 
+function startStream(res) {
+  const controller = new AbortController()
+  res.once('close', () => controller.abort())
+  res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' })
+  res.flushHeaders()
+  const emit = (event, data) => {
+    if (!controller.signal.aborted && !res.writableEnded) res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n')
+  }
+  return { controller, emit }
+}
+
 const messageSchema = z.object({ conversation: z.uuid(), message: z.string().trim().min(1).max(2000) })
 app.post('/api/chat', async (req, res) => {
   const input = messageSchema.parse(req.body)
-  const controller = new AbortController()
-  res.once('close', () => controller.abort())
-  res.set({
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'X-Accel-Buffering': 'no',
-  })
-  res.flushHeaders()
-  const emit = (event, data) => {
-    if (!controller.signal.aborted) res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n')
-  }
+  const { controller, emit } = startStream(res)
   const heartbeat = setInterval(() => { if (!controller.signal.aborted) res.write(': keepalive\n\n') }, 12000)
   try {
     await chat({ ...input, user: req.user, emit, signal: controller.signal })

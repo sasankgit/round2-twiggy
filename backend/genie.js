@@ -1,7 +1,8 @@
 import { GoogleGenAI } from '@google/genai'
-import { required } from './config.js'
+import { geminiModel, required } from './config.js'
 import { connectLocal } from './mcp.js'
-import { requestConstraints } from './diet.js'
+import { combineConstraints, requestConstraints } from './diet.js'
+import { mealPeriod } from '../shared/meal.js'
 
 const instruction = `
 You are Genie, Twiggy's food-ordering assistant. Use the tools for all catalog, cart and order facts.
@@ -12,6 +13,9 @@ constraints on cart edits. Consider quantity when checking the total. Do not sil
 order substitutes, or clear a cart to switch restaurants. Explain failures and offer safe alternatives.
 If an order request is too vague or a reference has no cart context, ask exactly one clarifying question.
 When the user has given enough detail, search, choose a valid match, edit the cart and call preview_order.
+Search and menu requests without a request to order or add items are read-only. Return at most three concise matches.
+Reply naturally in the user's language, including Hinglish. For a generic discovery request use the local meal period.
+For "my usual", use get_usual. Stage it only when the user explicitly asks to reorder it.
 For quantity changes use action set. For swaps use action replace and preserve quantity.
 When the user requests a specific dish conflicting with their diet or allergies, explain and offer an
 alternative without adding it. Call cancel_order only after an explicit request to cancel.
@@ -32,7 +36,7 @@ const summarize = cart => cart.items.map(item => item.quantity + ' × ' + item.n
 function hideConfirmation(result) {
   if (!result) return result
   if (result.confirmation_id) {
-    const { confirmation_id, ...safe } = result
+    const { confirmation_id: _confirmationId, ...safe } = result
     return safe
   }
   return result.preview ? { preview: hideConfirmation(result.preview) } : result
@@ -40,7 +44,7 @@ function hideConfirmation(result) {
 
 export function genie(commerce) {
   const ai = new GoogleGenAI({ apiKey: required('GEMINI_API_KEY') })
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+  const model = geminiModel
   const threads = new Map()
 
   return async function chat({ user, conversation, message, emit, signal }) {
@@ -74,11 +78,14 @@ export function genie(commerce) {
       const result = await connection.client.callTool({ name, arguments: args }, undefined, { signal })
       const data = result.structuredContent ?? { error: result.content?.[0]?.text ?? 'Tool failed.' }
       emit('tool_result', { name, result: hideConfirmation(data), ok: !result.isError })
-      if (['add_to_cart', 'preview_order', 'place_order'].includes(name)) emit('cart', await commerce.cart(user))
+      if (['add_to_cart', 'preview_order', 'place_order'].includes(name) || (name === 'get_usual' && args.add)) {
+        emit('cart', await commerce.cart(user))
+      }
       return data
     }
     function showPreview(preview, second = false) {
       thread.pending = preview
+      emit('confirmation', { ...hideConfirmation(preview), second })
       say((output ? '\n\n' : '') + summarize(preview.cart) + '\n\n'
         + (second
           ? 'This total is over ₹2,000. Reply “yes” again to place this order.'
@@ -96,7 +103,10 @@ export function genie(commerce) {
           say('There’s no pending cart preview. Ask me to review your cart first.')
         } else {
           const result = await call('place_order', { confirmation_id: pending.confirmation_id })
-          if (result.order) say('Order placed. Order ID ' + result.order.id + '. You can track it in Orders.')
+          if (result.order) {
+            thread.constraints = {}
+            say('Your order is in. Follow its progress below.')
+          }
           else if (result.preview) showPreview(result.preview, true)
           else say(result.error)
         }
@@ -105,6 +115,31 @@ export function genie(commerce) {
         const profile = await commerce.profile(user)
         if (!profile) throw new Error('Save your delivery profile before chatting.')
         const cart = await commerce.cart(user)
+        if (/^(?:review|preview) (?:my |the )?cart[.!]?$/i.test(message)) {
+          const preview = await call('preview_order', { constraints: thread.constraints })
+          if (preview.confirmation_id) showPreview(preview)
+          else say(preview.error)
+        } else if (/^(?:order my usual|reorder my usual)[.!]?$/i.test(message)) {
+          const result = await call('get_usual', { add: true, constraints: thread.constraints })
+          if (result.usual) {
+            const preview = await call('preview_order', {})
+            if (preview.confirmation_id) showPreview(preview)
+            else say(preview.error)
+          } else say(result.error ?? 'I couldn’t find a past meal that fits your current preferences.')
+        } else if (!cart.items.length && /^make it (?:two|2)[.!]?$/i.test(message)) {
+          say('Which dish would you like two of?')
+        } else {
+          await generate(profile, cart)
+        }
+      }
+      thread.history = [...thread.history, textPart('user', message), textPart('model', output)].slice(-maxHistory)
+      emit('done', { ...usage, model })
+    } finally {
+      thread.active = false
+      await connection?.close()
+    }
+
+    async function generate(profile, cart) {
         const { tools } = await connection.client.listTools()
         const functionDeclarations = tools.filter(tool => tool.name !== 'place_order').map(tool => ({
           name: tool.name, description: tool.description, parametersJsonSchema: tool.inputSchema,
@@ -119,7 +154,7 @@ export function genie(commerce) {
               abortSignal: signal,
               systemInstruction: instruction + '\nCurrent profile: ' + JSON.stringify({
                 city: profile.city, diet: profile.diet, allergens: profile.allergens, budget: profile.budget,
-              }) + '\nCurrent cart data: ' + JSON.stringify(cart),
+              }) + '\nCurrent cart data: ' + JSON.stringify(cart) + '\nLocal meal period: ' + mealPeriod(),
               tools: [{ functionDeclarations }],
               maxOutputTokens: 2048,
             },
@@ -140,9 +175,13 @@ export function genie(commerce) {
           for (const { name, args, id } of actions) {
             let toolArgs = args ?? {}
             if (name === 'search_restaurants' || name === 'get_menu') {
-              toolArgs = { ...toolArgs, ...thread.constraints }
-            } else if (name === 'add_to_cart' || name === 'preview_order') {
-              toolArgs = { ...toolArgs, constraints: { ...toolArgs.constraints, ...thread.constraints } }
+              toolArgs = combineConstraints(toolArgs, thread.constraints)
+              toolArgs.limit ??= name === 'search_restaurants' ? 4 : 8
+            } else if (['add_to_cart', 'preview_order', 'get_usual'].includes(name)) {
+              toolArgs = { ...toolArgs, constraints: combineConstraints(toolArgs.constraints, thread.constraints) }
+              if (name === 'get_usual' && !/\b(?:reorder|order (?:my|the) usual|get me my usual)\b/i.test(message)) {
+                toolArgs.add = false
+              }
             }
             const result = name === 'place_order' || !functionDeclarations.some(tool => tool.name === name)
               ? { error: 'Tool unavailable.' }
@@ -157,12 +196,6 @@ export function genie(commerce) {
           contents.push({ role: 'user', parts: responses })
         }
         if (!output) say('I couldn’t finish that request. Try narrowing it down or ask to review your cart.')
-      }
-      thread.history = [...thread.history, textPart('user', message), textPart('model', output)].slice(-maxHistory)
-      emit('done', { ...usage, model })
-    } finally {
-      thread.active = false
-      await connection?.close()
     }
   }
 }

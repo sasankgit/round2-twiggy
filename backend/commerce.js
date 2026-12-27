@@ -1,21 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { AppError, read, update } from './store.js'
 import { compatible } from './diet.js'
+import { cityCenters, distanceKm } from '../shared/location.js'
 
-const centers = {
-  Bengaluru: [12.9716, 77.5946], Mumbai: [19.076, 72.8777], Delhi: [28.6139, 77.209],
-  Hyderabad: [17.385, 78.4867], Chennai: [13.0827, 80.2707], Pune: [18.5204, 73.8567],
-}
 const lifecycle = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']
 const confirmationMinutes = 5
 
 function travel(restaurant, profile) {
-  const [lat, lng] = profile.location ? [profile.location.lat, profile.location.lng] : centers[profile.city]
-  const rad = Math.PI / 180
-  const a = Math.sin((restaurant.lat - lat) * rad / 2) ** 2
-    + Math.cos(lat * rad) * Math.cos(restaurant.lat * rad)
-    * Math.sin((restaurant.lng - lng) * rad / 2) ** 2
-  const distance = 12742 * Math.asin(Math.sqrt(Math.min(1, a)))
+  const distance = distanceKm(profile.location ?? cityCenters[profile.city], restaurant)
   return 5 + Math.ceil(distance * 1.25 * 60 / 24)
 }
 
@@ -104,6 +96,30 @@ export function commerce({ restaurants, dishes }) {
     return find(new Map(state.orders.map(item => [item.id, item])), id ?? state.orders.at(-1)?.id, 'Order')
   }
 
+  function usualFor(state, constraints) {
+    const profile = activeProfile(state)
+    const candidates = new Map()
+    for (const order of [...state.orders].reverse()) {
+      if (order.cancelled_at) continue
+      const items = order.cart.items.map(item => ({ id: item.id, quantity: item.quantity }))
+        .sort((a, b) => a.id.localeCompare(b.id))
+      const key = JSON.stringify(items)
+      const other = candidates.get(key)
+      if (other) {
+        other.times_ordered++
+        continue
+      }
+      try {
+        const cart = cartFor({ profile, cart: items, constraints })
+        validateCart(cart, profile)
+        candidates.set(key, { cart, times_ordered: 1 })
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error
+      }
+    }
+    return [...candidates.values()].sort((a, b) => b.times_ordered - a.times_ordered)[0] ?? null
+  }
+
   return {
     cities: [...new Set(restaurants.map(item => item.city))],
     async profile(user) { return (await read(user)).profile },
@@ -177,6 +193,18 @@ export function commerce({ restaurants, dishes }) {
       })
     },
     async cart(user) { return cartFor(await read(user)) },
+    async usual(user, { constraints, add = false } = {}) {
+      if (!add) return { usual: usualFor(await read(user), constraints) }
+      return update(user, state => {
+        if (state.cart.length) throw new AppError('Your cart already has items. Review it before reordering a past meal.', 409)
+        const usual = usualFor(state, constraints)
+        if (!usual) return { usual: null }
+        state.cart = usual.cart.items.map(item => ({ id: item.id, quantity: item.quantity }))
+        state.constraints = usual.cart.constraints
+        state.confirmation = null
+        return { usual }
+      })
+    },
     preview(user, { constraints } = {}) {
       return update(user, state => {
         state.constraints = { ...state.constraints, ...constraints }
